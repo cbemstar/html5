@@ -1,0 +1,380 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>GWD ZIP Editor + Bridged Preview (v8 – file:// fix)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    :root { font-family: system-ui, Segoe UI, Roboto, Arial, sans-serif; }
+    body { margin: 24px; }
+    h1 { font-size: 20px; margin: 0 0 12px; }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    .card { border: 1px solid #ddd; border-radius: 12px; padding: 16px; margin: 12px 0; }
+    .muted { color: #666; font-size: 12px; }
+    select, input[type="text"], input[type="number"], input[type="range"], button { padding: 8px 10px; border-radius: 8px; border: 1px solid #ccc; }
+    button { cursor: pointer; }
+    .grid { display: grid; grid-template-columns: 1fr auto auto auto; gap: 8px; align-items: center; }
+    .grid header { font-weight: 600; }
+    .idchip { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; background: #f5f5f5; padding: 2px 6px; border-radius: 6px; }
+    .ok { color: #0a7; }
+    .warn { color: #a70; }
+    .err { color: #a00; }
+    .hidden { display: none; }
+
+    /* Preview */
+    .preview { display:flex; gap:16px; align-items:flex-start; }
+    /* No allow-same-origin to keep sandbox strict; bridge handles control */
+    .preview iframe { width: 420px; height: 340px; border:1px solid #ddd; border-radius:12px; background:#fff; }
+    .preview .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; max-width: 780px; }
+    .field { display:flex; gap:6px; align-items:center; }
+    .field input[type="number"]{ width:86px; }
+    .tag { padding:2px 6px; background:#eef; border:1px solid #dbe; border-radius:6px; font-size:12px; }
+
+    /* Thumbnail strip */
+    #thumbStrip { display:flex; gap:8px; overflow-x:auto; padding:8px; border:1px dashed #ddd; border-radius:12px; background: #fafafa; }
+    .thumb { position:relative; flex:0 0 auto; border:1px solid #ccc; border-radius:8px; width:120px; height:90px; background:#fff; display:flex; align-items:center; justify-content:center; }
+    .thumb img { max-width:100%; max-height:100%; border-radius:8px; }
+    .thumb .time { position:absolute; bottom:4px; right:6px; background:rgba(0,0,0,0.65); color:#fff; padding:2px 5px; border-radius:6px; font-size:11px; }
+    .thumb.selected { outline:3px solid #3b82f6; }
+    .thumb.rangeStart::after { content:"start"; position:absolute; top:4px; left:6px; background:#16a34a; color:white; font-size:11px; padding:2px 5px; border-radius:6px; }
+    .thumb.rangeEnd::after { content:"end"; position:absolute; top:4px; left:6px; background:#ef4444; color:white; font-size:11px; padding:2px 5px; border-radius:6px; }
+
+    /* Diagnostics */
+    #diag { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12px; white-space:pre-wrap; background:#0b1220; color:#cde; padding:10px; border-radius:10px; max-height:180px; overflow:auto; }
+  </style>
+</head>
+<body>
+  <h1>GWD ZIP Editor + Bridged Preview</h1>
+  <div class="card">
+    <div class="row">
+      <input id="zipInput" type="file" accept=".zip" />
+      <span id="status" class="muted">Upload a Google Web Designer ZIP (published locally).</span>
+    </div>
+  </div>
+
+  <div id="htmlPickerCard" class="card hidden">
+    <div class="row">
+      <label for="htmlPicker"><strong>HTML file in ZIP:</strong></label>
+      <select id="htmlPicker"></select>
+      <button id="loadHtmlBtn">Load</button>
+      <span id="durTag" class="tag hidden">duration ~ <span id="durVal">0.0</span>s</span>
+    </div>
+    <div class="muted">Preview keeps scripts/styles intact and rewrites assets to Blob URLs. Handles <code>file://</code> and Windows paths by matching filenames inside the ZIP.</div>
+  </div>
+
+  <!-- Preview & timeline -->
+  <div id="previewCard" class="card hidden">
+    <div class="preview">
+      <iframe id="previewFrame" sandbox="allow-scripts"></iframe>
+      <div class="controls">
+        <div class="field">
+          <button id="playBtn">Play</button>
+          <button id="pauseBtn">Pause</button>
+          <button id="resetBtn" title="Reload preview HTML">Reset preview</button>
+        </div>
+        <div class="field" style="flex:1 1 100%; max-width:780px;">
+          <label for="scrub">Time</label>
+          <input id="scrub" type="range" min="0" max="15000" value="0" step="10" style="flex:1"/>
+          <span id="timeLabel" class="muted">0.00s</span>
+        </div>
+        <div class="field" style="gap:10px;">
+          <button id="hideNowBtn" title="Hide element(s) visible at current time">Hide visible now</button>
+          <button id="deleteNowBtn" title="Delete element(s) visible at current time">Delete visible now</button>
+        </div>
+        <div class="field">
+          <label>Cut from (s)</label><input id="startSec" type="number" min="0" step="0.1" value="0">
+          <label>to</label><input id="endSec" type="number" min="0" step="0.1" value="5">
+          <select id="visibleAction">
+            <option value="hide">Hide visible for entire range</option>
+            <option value="delete">Delete visible for entire range</option>
+          </select>
+          <button id="applyVisibleRangeBtn">Apply to range</button>
+        </div>
+        <div class="muted">Range mode targets only elements visible for the <strong>entire</strong> range (intersection). Use this to remove a whole end frame while keeping earlier frames intact.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Thumbnails (frame picker) -->
+  <div id="thumbCard" class="card hidden">
+    <div class="row" style="align-items:flex-start;">
+      <div class="field">
+        <label>Thumb every (ms)</label>
+        <input id="thumbStep" type="number" min="50" step="50" value="500">
+      </div>
+      <button id="makeThumbsBtn">Generate thumbnails</button>
+      <button id="pickRangeBtn" title="Use selected start/end thumbs to set the cut range">Use selected as range</button>
+      <button id="cutRangeNowBtn" title="Immediately apply Hide/Delete to range using selector above">Cut range now</button>
+    </div>
+    <div id="thumbStrip"></div>
+    <div class="muted">Click a thumbnail to jump to that time. Click two+ thumbs to mark <strong>start</strong> and <strong>end</strong> of a frame, then cut that slice.</div>
+  </div>
+
+  <!-- Element list + export -->
+  <div id="framesCard" class="card hidden">
+    <div class="grid" style="grid-template-columns: 24px 1fr 1fr 1fr;">
+      <header></header>
+      <header>Element</header>
+      <header>ID / Source</header>
+      <header>Classes</header>
+      <div style="grid-column: 1 / -1; height: 1px; background: #eee;"></div>
+    </div>
+    <div id="framesList" class="grid"></div>
+  </div>
+
+  <div id="controls" class="card hidden">
+    <div class="row">
+      <input id="filter" type="text" placeholder="Filter by id/tag/class (e.g. Text_3 or gwd-image)" />
+      <button id="downloadBtn" disabled>Download modified ZIP</button>
+      <button id="selfTestBtn" title="Verify JSZip">Zip self‑test</button>
+    </div>
+  </div>
+
+  <!-- Diagnostics -->
+  <div id="diagCard" class="card hidden">
+    <div class="row"><strong>Preview diagnostics</strong> <span class="muted">(first 30 messages)</span></div>
+    <div id="diag"></div>
+  </div>
+
+  <script>
+    (function boot(){
+      const statusEl = document.getElementById('status');
+      function setStatus(msg, cls='muted'){ statusEl.textContent = msg; statusEl.className = cls; }
+      function inject(src, onload){ const s=document.createElement('script'); s.src=src; s.onload=onload; s.onerror=onload; document.head.appendChild(s); }
+      function waitFor(test, cb, max=120){ let n=0; const iv=setInterval(()=>{ if(test()){ clearInterval(iv); cb(); } else if(++n>max){ clearInterval(iv); cb(new Error('timeout')); } }, 100); }
+      function start(){ if(window.JSZip) return initApp(); inject('https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',()=>{ waitFor(()=>window.JSZip, ()=>{ if(window.JSZip) initApp(); else inject('https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js',()=>waitFor(()=>window.JSZip, ()=> window.JSZip? initApp(): setStatus('Failed to load JSZip','err'))); }); }); }
+      start();
+
+      function initApp(){
+        const zipInput = document.getElementById('zipInput');
+        const htmlPicker = document.getElementById('htmlPicker');
+        const htmlPickerCard = document.getElementById('htmlPickerCard');
+        const loadHtmlBtn = document.getElementById('loadHtmlBtn');
+        const framesCard = document.getElementById('framesCard');
+        const framesList = document.getElementById('framesList');
+        const filterInput = document.getElementById('filter');
+        const downloadBtn = document.getElementById('downloadBtn');
+        const selfTestBtn = document.getElementById('selfTestBtn');
+        const previewCard  = document.getElementById('previewCard');
+        const previewFrame = document.getElementById('previewFrame');
+        const playBtn      = document.getElementById('playBtn');
+        const pauseBtn     = document.getElementById('pauseBtn');
+        const resetBtn     = document.getElementById('resetBtn');
+        const scrub        = document.getElementById('scrub');
+        const timeLabel    = document.getElementById('timeLabel');
+        const startSecEl   = document.getElementById('startSec');
+        const endSecEl     = document.getElementById('endSec');
+        const hideNowBtn   = document.getElementById('hideNowBtn');
+        const deleteNowBtn = document.getElementById('deleteNowBtn');
+        const applyVisibleRangeBtn = document.getElementById('applyVisibleRangeBtn');
+        const visibleAction = document.getElementById('visibleAction');
+        const durTag = document.getElementById('durTag');
+        const durVal = document.getElementById('durVal');
+        const thumbCard = document.getElementById('thumbCard');
+        const makeThumbsBtn = document.getElementById('makeThumbsBtn');
+        const pickRangeBtn = document.getElementById('pickRangeBtn');
+        const cutRangeNowBtn = document.getElementById('cutRangeNowBtn');
+        const thumbStrip = document.getElementById('thumbStrip');
+        const thumbStep = document.getElementById('thumbStep');
+        const diagCard = document.getElementById('diagCard');
+        const diag = document.getElementById('diag');
+
+        let zip=null, htmlPaths=[], currentHtmlPath=null, originalHTMLString='', doc=null, nodesCache=[]; let estimatedMs=15000; let lastPreviewHTML='';
+
+        function detectHtmlPaths(zipObj){ return Object.keys(zipObj.files).filter(n=>n.toLowerCase().endsWith('.html')); }
+        function guessIndex(paths){ const root=paths.find(p=>p.toLowerCase()==='index.html'); if(root) return root; const any=paths.find(p=>p.toLowerCase().endsWith('/index.html')); return any||paths[0]; }
+        function htmlToDoc(html){ return new DOMParser().parseFromString(html,'text/html'); }
+        function docToHtml(documentObj, keepFrom){ const htmlStr=documentObj.documentElement.outerHTML; if(/<!doctype html>/i.test(keepFrom)){ const m=keepFrom.match(/<!doctype[^>]*>/i); const d=m?m[0]:'<!DOCTYPE html>'; return d+'\n'+htmlStr;} return '<!DOCTYPE html>\n'+htmlStr; }
+        function candidateElements(documentObj){ const set=new Set(); const add=(sel)=>documentObj.querySelectorAll(sel).forEach(n=>set.add(n)); add('gwd-image, gwd-pagedeck, gwd-page, gwd-taparea, gwd-google-ad, gwd-text'); add('[id]'); add('[class*="gwd-gen-"]'); return Array.from(set); }
+        function describeNode(n){ const tag=n.tagName?n.tagName.toLowerCase():'(node)'; const id=n.id||''; const cls=n.className?(typeof n.className==='string'?n.className:''):''; const source=n.getAttribute?(n.getAttribute('source')||n.getAttribute('src')||n.getAttribute('data-gwd-image-source')||n.getAttribute('data-gwd-src')||''):''; return {tag,id,cls,source}; }
+        function renderList(nodes, filter=''){ framesList.innerHTML=''; const norm=s=>(s||'').toLowerCase(); const f=norm(filter); nodes.forEach((n,i)=>{ const {tag,id,cls,source}=describeNode(n); const text=`${tag}#${id}.${cls}`; if(f && !norm(text).includes(f) && !norm(source).includes(f)) return; const cbWrap=document.createElement('div'); const cb=document.createElement('input'); cb.type='checkbox'; cb.dataset.idx=String(i); cbWrap.appendChild(cb); const col1=document.createElement('div'); col1.textContent=tag; const col2=document.createElement('div'); col2.innerHTML=`${id?`<span class="idchip">#${id}</span>`:'<span class="muted">(no id)</span>'}${source?` &nbsp; <span class=\"muted\">${source}</span>`:''}`; const col3=document.createElement('div'); col3.textContent=cls||'(no classes)'; framesList.appendChild(cbWrap); framesList.appendChild(col1); framesList.appendChild(col2); framesList.appendChild(col3); }); }
+
+        // ---------- Preview builder (Blob URLs; preserve script/link order & attributes) ----------
+        const mimeMap = { '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.gif':'image/gif','.svg':'image/svg+xml','.webp':'image/webp','.avif':'image/avif', '.mp4':'video/mp4','.webm':'video/webm','.ogv':'video/ogg','.mp3':'audio/mpeg','.wav':'audio/wav','.ogg':'audio/ogg', '.woff':'font/woff','.woff2':'font/woff2','.ttf':'font/ttf','.otf':'font/otf', '.json':'application/json','.css':'text/css','.js':'text/javascript','.mjs':'text/javascript','.html':'text/html' };
+        function ext(p){ const i=p.lastIndexOf('.'); return i>=0?p.slice(i).toLowerCase():''; }
+        function pathDir(path){ const i=path.lastIndexOf('/'); return i>=0?path.slice(0,i+1):''; }
+        function basename(p){ const s=p.replace(/\\/g,'/'); const i=s.lastIndexOf('/'); return i>=0?s.slice(i+1):s; }
+        function normalizeRelPath(baseDir, rel){ try{ const url=new URL(rel, 'http://x/'+baseDir); let p=decodeURIComponent(url.pathname); if(p.startsWith('/')) p=p.slice(1); return p; }catch{ return rel; } }
+        function isInlineOrRemote(u){ return /^data:|^https?:|^blob:|^about:/i.test(u); }
+        function looksLikeFileURLOrWinPath(u){ return /^file:\/\//i.test(u) || /^[a-zA-Z]:[\\\/]/.test(u) || /^\\\\/.test(u); }
+
+        async function buildPreviewHTML(htmlPath){
+          const base = pathDir(htmlPath);
+          const files = Object.keys(zip.files);
+          const blobURL = new Map();
+          const textCache = new Map();
+          const missing = new Set();
+
+          async function fileText(p){ if(textCache.has(p)) return textCache.get(p); const f=zip.file(p); if(!f){ missing.add(p); return ''; } const t=await f.async('string'); textCache.set(p,t); return t; }
+          async function fileBlobURL(p, contentOverride){ if(blobURL.has(p)) return blobURL.get(p); const mime = mimeMap[ext(p)]||'application/octet-stream'; let blob; if(contentOverride!=null){ blob=new Blob([contentOverride], {type:mime}); } else { const f=zip.file(p); if(!f){ missing.add(p); return null; } blob=new Blob([await f.async('arraybuffer')], {type:mime}); } const url=URL.createObjectURL(blob); blobURL.set(p,url); return url; }
+
+          function findByBasename(name){ const cand = files.filter(fp=> basename(fp).toLowerCase()===name.toLowerCase()); if(cand.length===1) return cand[0]; // prefer near the HTML base
+            const inSameDir = cand.find(fp=> pathDir(fp)===base); return inSameDir||cand[0]||null; }
+
+          function resolveFrom(baseDir, raw){ if(!raw) return null; const clean=raw.split('#')[0].split('?')[0].replace(/^[.][/\\]/,''); if(looksLikeFileURLOrWinPath(clean)){ const bn = basename(clean.replace(/^file:\/\//i,'')); const byName = findByBasename(bn); return byName; }
+            if(files.includes(clean)) return clean; const resolved=normalizeRelPath(baseDir, clean); if(files.includes(resolved)) return resolved; // try basename fallback
+            const byName = findByBasename(basename(clean)); return byName||null; }
+
+          // Rewrite a CSS file's internal url(...) to blob URLs relative to the CSS file itself
+          async function makeRewrittenCSS(cssPath){
+            const cssBase = pathDir(cssPath);
+            let cssText = await fileText(cssPath);
+            // Inline simple @import (local only)
+            cssText = await (async ()=>{ const re = /@import\s+(?:url\()?("|'|)([^"')]+)\1\)?\s*;?/gi; let m; let out=''; let last=0; while((m=re.exec(cssText))){ out += cssText.slice(last, m.index); const url=m[2]; const p=resolveFrom(cssBase, url); if(p){ out += await fileText(p); } else { missing.add(normalizeRelPath(cssBase,url)); out += m[0]; } last = m.index + m[0].length; } out += cssText.slice(last); return out; })();
+            cssText = cssText.replace(/url\(([^)]+)\)/gi, (mm, inside)=>{ const raw=inside.replace(/['"]/g,'').trim(); if(isInlineOrRemote(raw)) return mm; const p=resolveFrom(cssBase, raw); if(!p){ missing.add(normalizeRelPath(cssBase, raw)); return mm; } const u=blobURL.get(p); return u? `url(${u})` : mm; });
+            const href = await fileBlobURL(cssPath, cssText);
+            return href; // blob URL to rewritten CSS
+          }
+
+          // Pre-create blob URLs so CSS rewrites can reference them
+          for(const p of files){ await fileBlobURL(p); }
+
+          // Build an HTML document and rewrite references
+          const original = await fileText(htmlPath);
+          const doc = htmlToDoc(original);
+
+          // Diagnostics forwarder + BRIDGE inside preview (no same-origin needed)
+          const bridge = doc.createElement('script');
+          bridge.textContent = `(()=>{function send(type,payload){try{parent.postMessage({__gwd_bridge__:true,type,payload},'*')}catch(e){}};window.addEventListener('error',e=>send('error', String(e.error||e.message||e)));const oe=console.error;console.error=function(...a){send('console-error', a.map(x=>String(x)).join(' '));return oe.apply(console,a)};function anims(){try{return document.getAnimations?document.getAnimations():[]}catch(e){return[]}}function setTime(ms){anims().forEach(a=>{try{a.pause();a.currentTime=ms}catch(_){}})}function play(){anims().forEach(a=>{try{a.play()}catch(_){}})}function pause(){anims().forEach(a=>{try{a.pause()}catch(_){}})}function duration(){let max=15000;try{anims().forEach(a=>{if(a.effect&&a.effect.getTiming){const t=a.effect.getTiming();const d=typeof t.duration==='number'?t.duration:0;const dl=t.delay||0;max=Math.max(max,dl+d)}})}catch(_){ }return Math.min(60000,max)}function listVisible(){const out=[];document.querySelectorAll('[id], gwd-image, gwd-page, gwd-pagedeck, [class*="gwd-gen-"], gwd-text').forEach(el=>{const st=getComputedStyle(el);const r=el.getBoundingClientRect();const vis=st.visibility!=='hidden'&&st.display!=='none'&&parseFloat(st.opacity||'1')>0.01&&r.width>1&&r.height>1;if(vis&&el.id) out.push(el.id)});return Array.from(new Set(out))}const pending=new Map();window.addEventListener('message',async(ev)=>{const d=ev.data;if(!d||d.__to_bridge__!==true) return;const {cmd,payload,nonce}=d;try{let result=null;if(cmd==='SCRUB'){setTime(payload.ms)}else if(cmd==='PLAY'){play()}else if(cmd==='PAUSE'){pause()}else if(cmd==='VISIBLE_IDS'){result=listVisible()}else if(cmd==='DURATION'){result=duration()}else if(cmd==='SNAPSHOT'){if(!window.html2canvas){await new Promise(res=>{const s=document.createElement('script');s.src='https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js';s.onload=res;s.onerror=res;document.head.appendChild(s)})}let dataUrl=null;try{const canvas=await window.html2canvas(document.body,{backgroundColor:null,useCORS:true,scale:(payload&&payload.scale)||0.33,logging:false});dataUrl=canvas.toDataURL('image/png')}catch(e){}result=dataUrl}parent.postMessage({__from_bridge__:true,nonce,ok:true,result},'*')}catch(err){parent.postMessage({__from_bridge__:true,nonce,ok:false,error:String(err)},'*')}});send('READY',{})})();`;
+          (doc.head||doc.documentElement).prepend(bridge);
+
+          // <link rel=stylesheet>
+          for(const link of [...doc.querySelectorAll('link[rel="stylesheet"][href]')]){
+            const href = link.getAttribute('href');
+            if(!href || isInlineOrRemote(href)) continue;
+            const p = resolveFrom(base, href);
+            if(!p){ missing.add(normalizeRelPath(base, href)); continue; }
+            const rewrittenHref = await makeRewrittenCSS(p);
+            if(rewrittenHref){ link.setAttribute('href', rewrittenHref); }
+          }
+
+          // <style> (inline) – rewrite url(...) relative to HTML
+          for(const st of [...doc.querySelectorAll('style')]){
+            st.textContent = st.textContent.replace(/url\(([^)]+)\)/gi, (mm, inside)=>{ const raw=inside.replace(/['"]/g,'').trim(); if(isInlineOrRemote(raw)) return mm; const p=resolveFrom(base, raw); if(!p) return mm; const u=blobURL.get(p); return u? `url(${u})` : mm; });
+          }
+
+          // <script src> – keep attributes; swap src to blob URL so execution order stays the same
+          for(const s of [...doc.querySelectorAll('script[src]')]){
+            const src = s.getAttribute('src');
+            if(!src || isInlineOrRemote(src)) continue; // leave remote alone
+            const p = resolveFrom(base, src);
+            if(!p){ missing.add(normalizeRelPath(base, src)); continue; }
+            const u = blobURL.get(p);
+            if(u) s.setAttribute('src', u);
+          }
+
+          // Assets on elements (img, video, source, etc.) + srcset
+          const attrNames = ['src','href','poster','data-gwd-image-source','data-gwd-src'];
+          for(const el of [...doc.querySelectorAll('*')]){
+            for(const a of attrNames){
+              if(!el.hasAttribute(a)) continue; const val=el.getAttribute(a); if(!val || isInlineOrRemote(val)) continue; const p=resolveFrom(base, val); if(!p) continue; const u=blobURL.get(p); if(u) el.setAttribute(a, u);
+            }
+            if(el.hasAttribute('srcset')){ // rewrite each candidate
+              const list = el.getAttribute('srcset');
+              const rewritten = list.split(',').map(part=>{ const [url, desc] = part.trim().split(/\s+/); if(isInlineOrRemote(url)) return part; const p=resolveFrom(base, url); if(!p) return part; const u=blobURL.get(p); return desc? `${u} ${desc}` : `${u}`; }).join(', ');
+              el.setAttribute('srcset', rewritten);
+            }
+            // inline style background urls
+            if(el.hasAttribute('style')){
+              let st = el.getAttribute('style');
+              st = st.replace(/url\(([^)]+)\)/gi, (mm, inside)=>{ const raw=inside.replace(/['"]/g,'').trim(); if(isInlineOrRemote(raw)) return mm; const p=resolveFrom(base, raw); if(!p) return mm; const u=blobURL.get(p); return u? `url(${u})` : mm; });
+              el.setAttribute('style', st);
+            }
+          }
+
+          const htmlOut = '<!DOCTYPE html>\n' + doc.documentElement.outerHTML;
+          return { html: htmlOut, missing: Array.from(missing) };
+        }
+
+        // ---------- Bridge helpers ----------
+        let bridgeReady = false; const pending = new Map(); let nonceSeq = 1;
+        window.addEventListener('message', (ev)=>{
+          const d = ev.data;
+          if(d && d.__gwd_bridge__ && d.type){ // diagnostics from child
+            const line = `[${d.type}] ${d.payload||''}`; const max=30; const lines = diag.textContent? diag.textContent.split('\n'):[]; lines.push(line); while(lines.length>max) lines.shift(); diag.textContent = lines.join('\n'); return; }
+          if(d && d.__from_bridge__){ const {nonce, ok, result, error} = d; const p = pending.get(nonce); if(!p) return; pending.delete(nonce); ok? p.resolve(result) : p.reject(new Error(error||'bridge error')); }
+        });
+        function callBridge(cmd, payload){ const nonce = nonceSeq++; return new Promise((resolve,reject)=>{ pending.set(nonce,{resolve,reject}); try{ previewFrame.contentWindow.postMessage({__to_bridge__:true, cmd, payload, nonce}, '*'); }catch(e){ pending.delete(nonce); reject(e); } }); }
+
+        function setScrub(val){ const v=Math.max(0, Number(val)||0); scrub.value=v; timeLabel.textContent=(v/1000).toFixed(2)+'s'; }
+
+        async function loadSelectedHtml(){
+          const file=zip.file(currentHtmlPath); if(!file) throw new Error('Selected HTML not found in ZIP.');
+          originalHTMLString=await file.async('string');
+          setStatus('Building preview…');
+          const { html, missing } = await buildPreviewHTML(currentHtmlPath);
+          lastPreviewHTML = html;
+          if(missing.length){ setStatus('Preview loaded. Missing (not in ZIP): '+missing.slice(0,4).join(', ')+(missing.length>4?' …':''), 'warn'); }
+          previewFrame.srcdoc = html; // sandboxed with allow-scripts only
+          framesCard.classList.remove('hidden'); previewCard.classList.remove('hidden'); document.getElementById('controls').classList.remove('hidden'); document.getElementById('thumbCard').classList.remove('hidden'); document.getElementById('diagCard').classList.remove('hidden'); downloadBtn.disabled=false;
+          // Parse original for editing
+          doc=htmlToDoc(originalHTMLString); nodesCache=candidateElements(doc); renderList(nodesCache, filterInput.value);
+          // Wait for READY ping from child bridge
+          bridgeReady = false;
+          const readyWait = new Promise((resolve)=>{
+            const h=(ev)=>{ const d=ev.data; if(d && d.__gwd_bridge__ && d.type==='READY'){ window.removeEventListener('message',h); resolve(true); } };
+            window.addEventListener('message',h);
+          });
+          await readyWait;
+          // Fetch duration from child
+          try{ estimatedMs = await callBridge('DURATION'); }catch(_){ estimatedMs = 15000; }
+          scrub.max=String(estimatedMs); setScrub(0); durVal.textContent=(estimatedMs/1000).toFixed(2); document.getElementById('durTag').classList.remove('hidden'); const defEnd=Math.min(estimatedMs,5000); endSecEl.value=(defEnd/1000).toFixed(2);
+        }
+
+        function applyHideDeleteByIds(ids, action){ let applied=0; ids.forEach(id=>{ const node=doc.getElementById(id); if(!node) return; if(action==='hide'){ const prev=node.getAttribute('style')||''; if(!/display\s*:\s*none/i.test(prev)){ node.setAttribute('style',(prev?prev+'; ':'')+'display:none !important'); applied++; } } else { if(node.parentNode){ node.parentNode.removeChild(node); applied++; } } }); return applied; }
+
+        async function visibleNowIds(){ try{ return await callBridge('VISIBLE_IDS'); }catch(_){ return []; } }
+        async function visibleIdsAcrossRange(startMs, endMs, stepMs){
+          const seenEvery=new Map(); const total=Math.max(1, Math.ceil((endMs-startMs)/stepMs)+1);
+          for(let t=startMs; t<=endMs+1; t+=stepMs){ setScrub(t); try{ await callBridge('SCRUB', {ms:t}); }catch(_){ } const ids = await visibleNowIds(); ids.forEach(id=> seenEvery.set(id,(seenEvery.get(id)||0)+1)); }
+          return [...seenEvery.entries()].filter(([id,c])=>c===total).map(([id])=>id);
+        }
+
+        // Thumbnail generator using child snapshots
+        function clearThumbs(){ thumbStrip.innerHTML=''; }
+        function addThumb(timeMs, dataUrl){ const div=document.createElement('div'); div.className='thumb'; div.dataset.timeMs=String(timeMs); const img=document.createElement('img'); img.src=dataUrl; const badge=document.createElement('div'); badge.className='time'; badge.textContent=(timeMs/1000).toFixed(2)+'s'; div.appendChild(img); div.appendChild(badge); thumbStrip.appendChild(div); return div; }
+        function getSelectedThumbTimes(){ const sel=[...thumbStrip.querySelectorAll('.thumb.selected')].map(t=>Number(t.dataset.timeMs)).sort((a,b)=>a-b); return sel; }
+        function markRange(){ [...thumbStrip.children].forEach(c=>{ c.classList.remove('rangeStart','rangeEnd'); }); const sel=getSelectedThumbTimes(); if(sel.length>=1){ const a=sel[0]; const first=[...thumbStrip.children].find(c=>Number(c.dataset.timeMs)===a); if(first) first.classList.add('rangeStart'); } if(sel.length>=2){ const b=sel[sel.length-1]; const last=[...thumbStrip.children].find(c=>Number(c.dataset.timeMs)===b); if(last) last.classList.add('rangeEnd'); } }
+
+        async function generateThumbnails(step){
+          clearThumbs(); const times=[]; for(let t=0; t<=estimatedMs; t+=step){ times.push(t); } if(times[times.length-1]!==estimatedMs) times.push(estimatedMs);
+          for(const t of times){ setScrub(t); await callBridge('SCRUB', {ms:t}); const dataUrl = await callBridge('SNAPSHOT', {scale:0.3}); const div = addThumb(t, dataUrl||''); div.addEventListener('click', ()=>{ div.classList.toggle('selected'); markRange(); setScrub(t); }); }
+          setStatus(`Generated ${times.length} thumbnails.`, 'ok');
+        }
+
+        // Events
+        zipInput.addEventListener('change', async (e)=>{
+          try{ const f=e.target.files[0]; if(!f) return; setStatus('Reading ZIP…'); const buf=await f.arrayBuffer(); zip=await JSZip.loadAsync(buf); const paths=detectHtmlPaths(zip); if(paths.length===0){ setStatus('No .html files found in ZIP. Is this a GWD export?','err'); return;} htmlPicker.innerHTML=''; paths.forEach(p=>{ const o=document.createElement('option'); o.value=p; o.textContent=p; htmlPicker.appendChild(o); }); currentHtmlPath=guessIndex(paths); htmlPicker.value=currentHtmlPath; htmlPickerCard.classList.remove('hidden'); setStatus('ZIP loaded. Choose the HTML entry then click Load.','ok'); htmlPaths=paths; }
+          catch(err){ console.error(err); setStatus('Failed to read ZIP: '+err.message,'err'); }
+        });
+        htmlPicker.addEventListener('change',(e)=>{ currentHtmlPath=e.target.value; });
+        loadHtmlBtn.addEventListener('click', async ()=>{ try{ await loadSelectedHtml(); }catch(err){ console.error(err); setStatus('Failed to load HTML: '+err.message,'err'); }});
+
+        playBtn.addEventListener('click',()=>{ callBridge('PLAY'); });
+        pauseBtn.addEventListener('click',()=>{ callBridge('PAUSE'); });
+        resetBtn.addEventListener('click',()=>{ previewFrame.srcdoc = lastPreviewHTML; setStatus('Preview reset.','ok'); });
+        scrub.addEventListener('input',()=>{ setScrub(scrub.value); callBridge('SCRUB', {ms:Number(scrub.value)}); });
+
+        hideNowBtn.addEventListener('click', async ()=>{ const ids=await visibleNowIds(); if(ids.length===0){ setStatus('Nothing visible at this time.','warn'); return;} const n=applyHideDeleteByIds(ids,'hide'); nodesCache=candidateElements(doc); renderList(nodesCache, filterInput.value); setStatus(`hide applied to ${n} element(s) at ${(Number(scrub.value)/1000).toFixed(2)}s.`,'ok'); });
+        deleteNowBtn.addEventListener('click', async ()=>{ const ids=await visibleNowIds(); if(ids.length===0){ setStatus('Nothing visible at this time.','warn'); return;} const n=applyHideDeleteByIds(ids,'delete'); nodesCache=candidateElements(doc); renderList(nodesCache, filterInput.value); setStatus(`delete applied to ${n} element(s) at ${(Number(scrub.value)/1000).toFixed(2)}s.`,'ok'); });
+
+        applyVisibleRangeBtn.addEventListener('click', async ()=>{
+          const startMs=Math.max(0, Number(startSecEl.value)*1000); const endMs=Math.max(startMs, Number(endSecEl.value)*1000); const step=120;
+          const ids=await visibleIdsAcrossRange(startMs,endMs,step); if(ids.length===0){ setStatus('No elements visible for the entire range.','warn'); return; }
+          const n=applyHideDeleteByIds(ids, visibleAction.value); nodesCache=candidateElements(doc); renderList(nodesCache, filterInput.value); setStatus(`${visibleAction.value} applied to ${n} element(s) for range ${(startMs/1000).toFixed(2)}–${(endMs/1000).toFixed(2)}s.`,'ok');
+        });
+
+        makeThumbsBtn.addEventListener('click', async ()=>{ const step = Math.max(50, Number(thumbStep.value)||500); await generateThumbnails(step); });
+        pickRangeBtn.addEventListener('click', ()=>{ const sel=getSelectedThumbTimes(); if(sel.length<2){ setStatus('Pick at least two thumbnails (start and end).','warn'); return;} startSecEl.value=(sel[0]/1000).toFixed(2); endSecEl.value=(sel[sel.length-1]/1000).toFixed(2); setStatus(`Range set to ${startSecEl.value}s–${endSecEl.value}s from thumbnails.`,'ok'); });
+        cutRangeNowBtn.addEventListener('click', async ()=>{ const startMs=Math.max(0, Number(startSecEl.value)*1000); const endMs=Math.max(startMs, Number(endSecEl.value)*1000); const step=120; const ids=await visibleIdsAcrossRange(startMs,endMs,step); if(ids.length===0){ setStatus('No elements visible for the entire selected range.','warn'); return;} const n=applyHideDeleteByIds(ids, visibleAction.value); nodesCache=candidateElements(doc); renderList(nodesCache, filterInput.value); setStatus(`Cut done: ${visibleAction.value} ${n} element(s).`,'ok'); });
+
+        downloadBtn.addEventListener('click', async ()=>{
+          try{ if(!doc||!zip||!currentHtmlPath) return; const newHtml=docToHtml(doc, originalHTMLString); zip.file(currentHtmlPath,newHtml); setStatus('Building ZIP…'); const blob=await zip.generateAsync({type:'blob'}); const a=document.createElement('a'); a.href=URL.createObjectURL(blob); a.download=(zipInput.files[0]?.name||'banner.zip').replace(/\.zip$/i,'')+'_modified.zip'; document.body.appendChild(a); a.click(); URL.revokeObjectURL(a.href); a.remove(); setStatus('Done. Downloaded modified ZIP.','ok'); }catch(err){ console.error(err); setStatus('Failed to generate ZIP: '+err.message,'err'); }
+        });
+
+        selfTestBtn.addEventListener('click', async ()=>{ try{ setStatus('Zip self‑test…'); const t=new JSZip(); t.file('hello.txt','world'); const blob=await t.generateAsync({type:'blob'}); const buf=await blob.arrayBuffer(); const rt=await JSZip.loadAsync(buf); const txt=await rt.file('hello.txt').async('string'); setStatus(txt==='world'?'Zip self‑test passed.':'Zip self‑test failed.','ok'); }catch(e){ console.error(e); setStatus('Self‑test error: '+e.message,'err'); } });
+      }
+    })();
+  </script>
+</body>
+</html>
