@@ -264,7 +264,7 @@
           }
 
           // Assets on elements (img, video, source, etc.) + srcset
-          const attrNames = ['src','href','poster','data-gwd-image-source','data-gwd-src'];
+          const attrNames = ['src','href','poster','data-gwd-image-source','data-gwd-src','source','sourceset','data-gwd-sourceset'];
           for(const el of [...doc.querySelectorAll('*')]){
             for(const a of attrNames){
               if(!el.hasAttribute(a)) continue; const val=el.getAttribute(a); if(!val || isInlineOrRemote(val)) continue; const p=resolveFrom(base, val); if(!p) continue; const u=blobURL.get(p); if(u) el.setAttribute(a, u);
